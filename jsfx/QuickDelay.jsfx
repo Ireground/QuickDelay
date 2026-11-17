@@ -1,0 +1,598 @@
+desc:QuickDelay - 8-tap delay (ReaDelay-style, custom GUI)
+//author: Claude for Ireground
+//tags: delay multitap tempo-sync
+// Each of the 8 taps has: time (synced fraction N/D with Normal/Dotted/Triplet, or ms),
+// feedback, lowpass, highpass, resolution (bits), stereo width, volume, pan.
+// Every tap parameter has a LINK switch: when on, moving it on any tap sets all 8 taps.
+
+options:maxmem=33554432
+options:no_meter
+
+slider1:wet_db=-6<-60,12,0.1>-Wet (dB)
+slider2:dry_db=0<-60,12,0.1>-Dry (dB)
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+@init
+ext_noinit = 1.0;
+gfx_ext_retina = 1;
+
+// ---------------- memory layout ----------------
+NP  = 16;    // params per tap
+TP  = 0;     // tap params: TP[t*NP + p]   (0..127)
+LNK = 128;   // link flags per group (8)
+GL  = 136;   // 0 active tab, 1 solo active, 2 magic
+NSER = 144;  // serialized size
+
+// param indices
+P_EN=0; P_NUM=2; P_DEN=3; P_MODE=4; P_MS=5; P_FB=6; P_LP=7; P_HP=8;
+P_BITS=9; P_WID=10; P_VOL=11; P_PAN=12;
+
+// DSP arrays
+DTG=200; DCUR=210; GTG=220; GSM=230; FBG=240; LPON=250; LA1=260; LA2=270; LA3=280;
+HPON=290; HA1=300; HA2=310; HA3=320; BQ=330; WD=340; PLG=350; PRG=360;
+FS=400;      // filter states, 8 per tap
+MNUM=500; MDEN=520; // division menu tables
+BUF=1024;
+
+// defaults (only for a fresh instance; @serialize overwrites on load)
+GL[2] != 7357 ? (
+  t = 0;
+  loop(8,
+    b = t*NP;
+    TP[b+P_EN]   = (t == 0);
+    TP[b+P_NUM]  = t+1;
+    TP[b+P_DEN]  = 8;
+    TP[b+P_MODE] = 0;
+    TP[b+P_MS]   = 250*(t+1);
+    TP[b+P_FB]   = -12;
+    TP[b+P_LP]   = 20000;
+    TP[b+P_HP]   = 20;
+    TP[b+P_BITS] = 24;
+    TP[b+P_WID]  = 1;
+    TP[b+P_VOL]  = 0;
+    TP[b+P_PAN]  = 0;
+    t += 1;
+  );
+  memset(LNK, 0, 8);
+  GL[0] = 0; GL[1] = 0; GL[2] = 7357;
+);
+
+// division menu
+MNUM[0]=1; MDEN[0]=1;  MNUM[1]=1; MDEN[1]=2;  MNUM[2]=1; MDEN[2]=4;
+MNUM[3]=1; MDEN[3]=8;  MNUM[4]=1; MDEN[4]=16; MNUM[5]=1; MDEN[5]=32;
+MNUM[6]=1; MDEN[6]=64; MNUM[7]=3; MDEN[7]=16; MNUM[8]=3; MDEN[8]=8;
+MNUM[9]=2; MDEN[9]=1;  MNUM[10]=4; MDEN[10]=1;
+NMENU = 11;
+
+// delay buffers: 8 taps x 2 channels, up to 10 s each
+buflen = min(floor(srate*10) + 8, floor((33554432 - BUF) / 16));
+memset(BUF, 0, buflen*16);
+memset(FS, 0, 64);
+wpos = 0;
+first_block = 1;
+dsc = 1 - exp(-1/(srate*0.08));
+gsc = 1 - exp(-1/(srate*0.01));
+wsc = 1 - exp(-1/(srate*0.02));
+
+// ---------------- shared helpers ----------------
+function tapsec(t) local(b, m, sec, bpm)
+(
+  b = t*NP; m = TP[b+P_MODE];
+  bpm = tempo > 0 ? tempo : 120;
+  m == 3 ? (sec = TP[b+P_MS]/1000) : (
+    sec = 4*TP[b+P_NUM]/max(1,TP[b+P_DEN]) * 60/bpm;
+    m == 1 ? sec *= 1.5;
+    m == 2 ? sec *= 2/3;
+  );
+  sec;
+);
+
+function pgroup(p)
+(
+  (p >= P_NUM && p <= P_MS) ? 0 : (p >= P_FB && p <= P_PAN) ? p - 5 : -1;
+);
+
+// set a parameter on the active tap, or on all taps if its group is linked
+function setp(p, v) local(g, i, k, src)
+(
+  g = pgroup(p);
+  TP[act*NP + p] = v;
+  g >= 0 && LNK[g] ? (
+    g == 0 ? (
+      // time is linked as a whole: copy mode, N, D and ms
+      i = 0;
+      loop(8,
+        k = P_NUM; loop(4, TP[i*NP+k] = TP[act*NP+k]; k += 1);
+        i += 1;
+      );
+    ) : (
+      i = 0; loop(8, TP[i*NP+p] = v; i += 1);
+    );
+  );
+);
+
+// ---------------- GUI helpers ----------------
+C_BG=0x151514; C_PANEL=0xE4E4E1; C_INSET=0xC9C9C5; C_HOVER=0xBBBBB7;
+C_TEXT=0x1C1C1A; C_LABEL=0x5C5C59;
+C_OR=0xEF5C25; C_BL=0x3960B6; C_PU=0x8A4AB8; C_TE=0x2D908B; C_GR=0x23955F;
+
+function col(c) ( gfx_set(((c>>16)&255)/255, ((c>>8)&255)/255, (c&255)/255, 1); );
+function X(v) ( ox + v*s );
+function Y(v) ( oy + v*s );
+function hit(x,y,w,h) ( mx >= X(x) && mx < X(x+w) && my >= Y(y) && my < Y(y+h) );
+
+function rr(x,y,w,h,r) local(xs,ys,ws,hs,rs)
+(
+  xs = X(x); ys = Y(y); ws = w*s; hs = h*s;
+  rs = min(r*s, min(ws,hs)/2);
+  rs < 1 ? gfx_rect(xs, ys, ws, hs) : (
+    gfx_rect(xs+rs, ys, ws-2*rs, hs);
+    gfx_rect(xs, ys+rs, ws, hs-2*rs);
+    gfx_circle(xs+rs, ys+rs, rs, 1, 1);
+    gfx_circle(xs+ws-rs-1, ys+rs, rs, 1, 1);
+    gfx_circle(xs+rs, ys+hs-rs-1, rs, 1, 1);
+    gfx_circle(xs+ws-rs-1, ys+hs-rs-1, rs, 1, 1);
+  );
+);
+
+// flags: 0 left, 1 center, 2 right (+4 vertical center is always added)
+function txt(x,y,w,h,str,fl)
+(
+  gfx_x = X(x); gfx_y = Y(y);
+  gfx_drawstr(str, fl|4|256, X(x+w), Y(y+h));
+);
+
+function dot(x,y,r,c) ( col(c); gfx_circle(X(x), Y(y), r*s, 1, 1); );
+
+function setfonts()
+(
+  gfx_setfont(1, "Consolas", max(8, 12*s));
+  gfx_setfont(2, "Consolas", max(8, 13*s), 'b');
+  gfx_setfont(3, "Consolas", max(10, 24*s), 'b');
+  gfx_setfont(4, "Consolas", max(12, 32*s), 'b');
+  gfx_setfont(5, "Consolas", max(7, 11*s), 'b');
+  gfx_setfont(6, "Consolas", max(7, 10*s));
+);
+
+function panel(x,y,w,h,title,dc)
+(
+  col(C_PANEL); rr(x,y,w,h,9);
+  gfx_setfont(5); col(C_LABEL); txt(x+14, y+6, w-40, 18, title, 0);
+  dot(x+w-16, y+15, 4, dc);
+);
+
+// pill button; returns 1 when clicked
+function pill(x,y,w,h,label,on,oc) local(over, ret)
+(
+  over = hit(x,y,w,h);
+  ret = 0;
+  over && clicked ? ( ret = 1; clicked = 0; );
+  col(on ? oc : over ? C_HOVER : C_INSET);
+  rr(x,y,w,h,h/2);
+  gfx_setfont(5);
+  on ? gfx_set(1,1,1,1) : col(C_TEXT);
+  txt(x, y, w, h, label, 1);
+  ret;
+);
+
+// generic draggable control: start drag / detect double-click
+function ctl(id, over)
+(
+  over && clicked ? (
+    (time_precise() - lc_t < 0.3 && lc_id == id) ? (
+      dbl_id = id; lc_t = 0; drag_id = 0;
+    ) : (
+      drag_id = id; dstart = 1; dsx = mx; dsy = my;
+      lc_t = time_precise(); lc_id = id;
+    );
+    clicked = 0;
+  );
+);
+
+// ----- tap parameter mapping -----
+function p2n(p, v)
+(
+  p == P_FB ? (v + 60)/60 :
+  (p == P_LP || p == P_HP) ? log(v/20)/log(1000) :
+  p == P_BITS ? (v - 1)/23 :
+  (p == P_WID || p == P_PAN) ? (v + 1)/2 :
+  p == P_VOL ? (v + 60)/72 : 0;
+);
+function n2p(p, n)
+(
+  n = max(0, min(1, n));
+  p == P_FB ? n*60 - 60 :
+  (p == P_LP || p == P_HP) ? 20*1000^n :
+  p == P_BITS ? floor(1 + n*23 + 0.5) :
+  (p == P_WID || p == P_PAN) ? n*2 - 1 :
+  p == P_VOL ? n*72 - 60 : 0;
+);
+function pdef(p)
+(
+  p == P_FB ? -12 : p == P_LP ? 20000 : p == P_HP ? 20 : p == P_BITS ? 24 :
+  p == P_WID ? 1 : 0;
+);
+function fmtval(p, v)
+(
+  p == P_FB ? ( v <= -59.9 ? strcpy(#val, "OFF") : sprintf(#val, "%.1f dB", v) ) :
+  p == P_LP ? ( v >= 19990 ? strcpy(#val, "OPEN") : v >= 1000 ? sprintf(#val, "%.2f kHz", v/1000) : sprintf(#val, "%d Hz", v+0.5) ) :
+  p == P_HP ? ( v <= 20.5 ? strcpy(#val, "OFF") : v >= 1000 ? sprintf(#val, "%.2f kHz", v/1000) : sprintf(#val, "%d Hz", v+0.5) ) :
+  p == P_BITS ? sprintf(#val, "%d bit", v) :
+  p == P_WID ? sprintf(#val, "%.2f", v) :
+  p == P_VOL ? ( v <= -59.9 ? strcpy(#val, "-inf dB") : v >= 0 ? sprintf(#val, "+%.1f dB", v) : sprintf(#val, "%.1f dB", v) ) :
+  p == P_PAN ? ( abs(v) < 0.005 ? strcpy(#val, "C") : v < 0 ? sprintf(#val, "L%d", -v*100+0.5) : sprintf(#val, "R%d", v*100+0.5) );
+);
+
+// slim line slider row for a tap parameter
+function prow(p, label, y) local(x, v, n, id, over, tx, tw, g, st)
+(
+  x = 348; id = 100 + p; g = pgroup(p);
+  pill(x+14, y+4, 40, 18, "LINK", LNK[g], C_PU) ? LNK[g] = !LNK[g];
+  gfx_setfont(1); col(C_LABEL); txt(x+64, y, 86, 26, label, 0);
+  tx = x + 150; tw = 462 - 150 - 104;
+  over = hit(tx-6, y, tw+12, 26);
+  ctl(id, over);
+  v = TP[act*NP + p];
+  drag_id == id ? (
+    dstart ? ( dsv = p2n(p, v); dstart = 0; );
+    n = dsv + (mx - dsx)/(tw*s) * (fine ? 0.15 : 1);
+    setp(p, n2p(p, n));
+  );
+  dbl_id == id ? ( setp(p, pdef(p)); dbl_id = 0; );
+  over && mouse_wheel != 0 ? (
+    st = p == P_BITS ? 1/23 : (fine ? 0.002 : 0.01);
+    setp(p, n2p(p, p2n(p, v) + (mouse_wheel > 0 ? st : -st)));
+    mouse_wheel = 0;
+  );
+  v = TP[act*NP + p]; n = max(0, min(1, p2n(p, v)));
+  col(over || drag_id == id ? C_HOVER : C_INSET); rr(tx, y+11, tw, 4, 2);
+  col(C_PU); rr(tx, y+11, max(4, tw*n), 4, 2);
+  col(C_TEXT); rr(tx + tw*n - 1.5, y+5, 3, 16, 1.5);
+  fmtval(p, v);
+  gfx_setfont(2); col(C_TEXT); txt(x+462-100, y, 86, 26, #val, 2);
+);
+
+// global mix slider (slider1 / slider2)
+function mixrow(which, label, y) local(x, v, n, id, over, tx, tw)
+(
+  x = 10; id = 10 + which;
+  gfx_setfont(1); col(C_LABEL); txt(x+14, y, 50, 26, label, 0);
+  tx = x + 66; tw = 330 - 66 - 96;
+  over = hit(tx-6, y, tw+12, 26);
+  ctl(id, over);
+  v = which == 1 ? wet_db : dry_db;
+  drag_id == id ? (
+    dstart ? ( dsv = (v + 60)/72; dstart = 0; );
+    v = max(-60, min(12, ((dsv + (mx - dsx)/(tw*s) * (fine ? 0.15 : 1)))*72 - 60));
+  );
+  dbl_id == id ? ( v = which == 1 ? -6 : 0; dbl_id = 0; );
+  over && mouse_wheel != 0 ? ( v = max(-60, min(12, v + (mouse_wheel > 0 ? 0.5 : -0.5)*(fine ? 0.2 : 1))); mouse_wheel = 0; );
+  which == 1 ? ( v != wet_db ? ( wet_db = v; slider_automate(1); ); )
+             : ( v != dry_db ? ( dry_db = v; slider_automate(2); ); );
+  n = (v + 60)/72;
+  col(over || drag_id == id ? C_HOVER : C_INSET); rr(tx, y+11, tw, 4, 2);
+  col(C_TE); rr(tx, y+11, max(4, tw*n), 4, 2);
+  col(C_TEXT); rr(tx + tw*n - 1.5, y+5, 3, 16, 1.5);
+  v <= -59.9 ? strcpy(#val, "-inf dB") : v >= 0 ? sprintf(#val, "+%.1f dB", v) : sprintf(#val, "%.1f dB", v);
+  gfx_setfont(2); col(C_TEXT); txt(x+330-96, y, 82, 26, #val, 2);
+);
+
+function tshort(t) local(b, m)
+(
+  b = t*NP; m = TP[b+P_MODE];
+  m == 3 ? (
+    TP[b+P_MS] >= 1000 ? sprintf(#ts, "%.2fs", TP[b+P_MS]/1000) : sprintf(#ts, "%dms", TP[b+P_MS]+0.5);
+  ) : (
+    sprintf(#ts, "%d/%d%s", TP[b+P_NUM], TP[b+P_DEN], m == 1 ? "D" : m == 2 ? "T" : "");
+  );
+);
+
+@serialize
+file_mem(0, 0, NSER);
+
+@block
+wetg_t = wet_db <= -59.9 ? 0 : 10^(wet_db/20);
+dryg_t = dry_db <= -59.9 ? 0 : 10^(dry_db/20);
+solo = GL[1]; actb = GL[0];
+lim = 0.45*srate;
+t = 0;
+loop(8,
+  b = t*NP;
+  DTG[t] = min(max(tapsec(t)*srate, 1), buflen - 4);
+  first_block ? DCUR[t] = DTG[t];
+  on = solo ? (t == actb) : TP[b+P_EN];
+  GTG[t] = on ? (TP[b+P_VOL] <= -59.9 ? 0 : 10^(TP[b+P_VOL]/20)) : 0;
+  FBG[t] = on ? (TP[b+P_FB] <= -59.9 ? 0 : 10^(TP[b+P_FB]/20)) : 0;
+
+  f = min(TP[b+P_LP], lim);
+  LPON[t] = TP[b+P_LP] < 19990 && f < lim;
+  g = tan($pi*f/srate);
+  LA1[t] = 1/(1 + g*(g + 1.414213562)); LA2[t] = g*LA1[t]; LA3[t] = g*LA2[t];
+
+  f = min(TP[b+P_HP], lim);
+  HPON[t] = TP[b+P_HP] > 20.5;
+  g = tan($pi*f/srate);
+  HA1[t] = 1/(1 + g*(g + 1.414213562)); HA2[t] = g*HA1[t]; HA3[t] = g*HA2[t];
+
+  BQ[t] = TP[b+P_BITS] >= 24 ? 0 : 2^(floor(TP[b+P_BITS]) - 1);
+  WD[t] = TP[b+P_WID];
+  pn = TP[b+P_PAN];
+  PLG[t] = min(1, 1 - pn); PRG[t] = min(1, 1 + pn);
+  t += 1;
+);
+first_block ? ( wetg = wetg_t; dryg = dryg_t; first_block = 0; );
+
+@sample
+inL = spl0; inR = spl1;
+outL = 0; outR = 0;
+wetg += (wetg_t - wetg)*wsc;
+dryg += (dryg_t - dryg)*wsc;
+t = 0;
+loop(8,
+  d  = (DCUR[t] += (DTG[t] - DCUR[t])*dsc);
+  gg = (GSM[t]  += (GTG[t] - GSM[t])*gsc);
+  bL = BUF + t*2*buflen; bR = bL + buflen;
+  rp = wpos - d; rp < 0 ? rp += buflen;
+  i0 = rp|0; fr = rp - i0; i1 = i0 + 1; i1 >= buflen ? i1 = 0;
+  l = bL[i0] + (bL[i1] - bL[i0])*fr;
+  r = bR[i0] + (bR[i1] - bR[i0])*fr;
+
+  (q = BQ[t]) ? ( l = floor(l*q + 0.5)/q; r = floor(r*q + 0.5)/q; );
+
+  fp = FS + t*8;
+  // safety: reset a tap if its filter ever goes invalid
+  (fp[0] != fp[0] || fp[1] != fp[1] || fp[2] != fp[2] || fp[3] != fp[3] || fp[4] != fp[4] || fp[5] != fp[5] || fp[6] != fp[6] || fp[7] != fp[7]) ? memset(fp, 0, 8);
+  LPON[t] ? (
+    a1 = LA1[t]; a2 = LA2[t]; a3 = LA3[t];
+    v3 = l - fp[1]; v1 = a1*fp[0] + a2*v3; v2 = fp[1] + a2*fp[0] + a3*v3;
+    fp[0] = 2*v1 - fp[0]; fp[1] = 2*v2 - fp[1]; l = v2;
+    v3 = r - fp[3]; v1 = a1*fp[2] + a2*v3; v2 = fp[3] + a2*fp[2] + a3*v3;
+    fp[2] = 2*v1 - fp[2]; fp[3] = 2*v2 - fp[3]; r = v2;
+  );
+  HPON[t] ? (
+    a1 = HA1[t]; a2 = HA2[t]; a3 = HA3[t];
+    v3 = l - fp[5]; v1 = a1*fp[4] + a2*v3; v2 = fp[5] + a2*fp[4] + a3*v3;
+    fp[4] = 2*v1 - fp[4]; fp[5] = 2*v2 - fp[5]; l = l - 1.414213562*v1 - v2;
+    v3 = r - fp[7]; v1 = a1*fp[6] + a2*v3; v2 = fp[7] + a2*fp[6] + a3*v3;
+    fp[6] = 2*v1 - fp[6]; fp[7] = 2*v2 - fp[7]; r = r - 1.414213562*v1 - v2;
+  );
+
+  fb = FBG[t];
+  bL[wpos] = max(-4, min(4, inL + l*fb));
+  bR[wpos] = max(-4, min(4, inR + r*fb));
+
+  w = WD[t]; m = (l + r)*0.5; sd = (l - r)*0.5*w;
+  outL += (m + sd)*gg*PLG[t];
+  outR += (m - sd)*gg*PRG[t];
+  t += 1;
+);
+wpos += 1; wpos >= buflen ? wpos = 0;
+// safety: never send invalid values to REAPER
+(outL != outL || outR != outR) ? ( outL = outR = 0; memset(FS, 0, 64); memset(BUF, 0, buflen*16); );
+spl0 = inL*dryg + outL*wetg;
+spl1 = inR*dryg + outR*wetg;
+
+@gfx 820 480
+// ================= frame =================
+s = min(gfx_w/820, gfx_h/480);
+ox = floor((gfx_w - 820*s)/2); oy = floor((gfx_h - 480*s)/2);
+s != last_s ? ( setfonts(); last_s = s; );
+
+mx = mouse_x; my = mouse_y;
+down = mouse_cap & 1;
+clicked = down && !last_down;
+!down ? drag_id = 0;
+fine = (mouse_cap & 8) ? 1 : 0;   // Shift = fine
+fine != last_fine && drag_id ? ( dsx = mx; dsy = my; dstart = 1; );
+
+act = GL[0];
+bpm = tempo > 0 ? tempo : 120;
+
+col(C_BG); gfx_rect(0, 0, gfx_w, gfx_h);
+
+// ---------- header ----------
+col(C_PANEL); rr(10, 10, 800, 46, 9);
+gfx_setfont(3);
+col(C_TEXT); txt(26, 10, 200, 46, "QUICK", 0);
+gfx_measurestr("QUICK", tw_, th_);
+col(C_OR); txt(26 + tw_/s, 10, 200, 46, "DELAY", 0);
+cnt = 0; gt = 0; loop(8, cnt += TP[gt*NP+P_EN] ? 1 : 0; gt += 1);
+sprintf(#st, "%.1f BPM  ·  %d/8 ON%s", bpm, cnt, GL[1] ? "  ·  SOLO" : "");
+gfx_setfont(5); gfx_measurestr(#st, sw_, sh_);
+pw_ = sw_/s + 40;
+col(C_INSET); rr(796 - pw_, 21, pw_, 24, 12);
+dot(796 - pw_ + 14, 33, 4, GL[1] ? C_OR : C_GR);
+col(C_TEXT); txt(796 - pw_ + 24, 21, pw_ - 30, 24, #st, 0);
+
+// ---------- taps panel ----------
+panel(10, 64, 800, 120, "TAPS", C_OR);
+i = 0;
+loop(8,
+  tx_ = 24 + i*97; ty_ = 88;
+  sel = i == act; en_ = TP[i*NP+P_EN];
+  over_ = hit(tx_, ty_, 92, 28);
+  dover = hit(tx_, ty_, 24, 28);
+  over_ && clicked ? (
+    dover ? (TP[i*NP+P_EN] = !en_) : (act = i);
+    clicked = 0;
+    en_ = TP[i*NP+P_EN];
+  );
+  col(sel ? C_OR : over_ ? C_HOVER : C_INSET); rr(tx_, ty_, 92, 28, 14);
+  sel ? (
+    gfx_set(1,1,1,1); gfx_circle(X(tx_+13), Y(ty_+14), 4.5*s, en_, 1);
+  ) : (
+    en_ ? dot(tx_+13, ty_+14, 4.5, C_GR) : ( col(C_LABEL); gfx_circle(X(tx_+13), Y(ty_+14), 4.5*s, 0, 1); );
+  );
+  gfx_setfont(2);
+  sel ? gfx_set(1,1,1,1) : col(en_ ? C_TEXT : C_LABEL);
+  sprintf(#tn, "%d", i+1); txt(tx_+23, ty_, 20, 28, #tn, 0);
+  tshort(i); gfx_setfont(6); txt(tx_+36, ty_, 48, 28, #ts, 2);
+  i += 1;
+);
+
+// timeline
+lx = 24; ly = 124; lw = 772; lh = 50;
+col(C_INSET); rr(lx, ly, lw, lh, 6);
+beat = 60/bpm;
+maxs = tapsec(act); gt = 0;
+loop(8, TP[gt*NP+P_EN] ? maxs = max(maxs, tapsec(gt)); gt += 1);
+tmax = max(4*beat, ceil(maxs*1.12/beat)*beat);
+nb = tmax/beat; bstep = nb > 48 ? 4 : 1;
+k = bstep;
+while (k*beat < tmax) (
+  col((k % 4) == 0 ? C_LABEL : C_HOVER);
+  gx = X(lx + 6 + (lw-12)*k*beat/tmax);
+  gfx_line(gx, Y(ly+4), gx, Y(ly+lh-4));
+  k += bstep;
+);
+// markers: feedback ghosts first, then taps (active last so it sits on top)
+pass = 0;
+loop(2,
+  gt = 0;
+  loop(8,
+    isact = gt == act; en_ = TP[gt*NP+P_EN];
+    ((pass == 0 && !isact) || (pass == 1 && isact)) && (en_ || isact) ? (
+      gsec = tapsec(gt);
+      vdb = TP[gt*NP+P_VOL]; fdb = TP[gt*NP+P_FB];
+      c_ = isact ? C_OR : en_ ? C_TEXT : C_LABEL;
+      // ghosts
+      fdb > -59.9 ? (
+        k = 2; gdb = vdb + fdb;
+        while (k <= 64 && k*gsec < tmax && gdb > -60) (
+          hh = (lh-12)*max(0, min(1, (gdb + 60)/72));
+          col(c_); gfx_a = 0.30;
+          gx = X(lx + 6 + (lw-12)*k*gsec/tmax);
+          gfx_rect(gx - s, Y(ly+lh-4) - hh*s, 2*s, hh*s);
+          k += 1; gdb += fdb;
+        );
+        gfx_a = 1;
+      );
+      hh = (lh-12)*max(0.08, min(1, (vdb + 60)/72));
+      gx = X(lx + 6 + (lw-12)*gsec/tmax);
+      col(c_); gfx_a = en_ ? 1 : 0.5;
+      gfx_rect(gx - 1.5*s, Y(ly+lh-4) - hh*s, 3*s, hh*s);
+      gfx_circle(gx, Y(ly+lh-4) - hh*s, 3*s, 1, 1);
+      gfx_a = 1;
+      gfx_setfont(6); sprintf(#tn, "%d", gt+1);
+      gfx_measurestr(#tn, nw_, nh_);
+      gfx_x = gx + 4*s; gfx_y = Y(ly+3); gfx_drawstr(#tn);
+      // click a marker to select its tab
+      clicked && abs(mx - gx) < 7*s && my >= Y(ly) && my < Y(ly+lh) ? ( act = gt; clicked = 0; );
+    );
+    gt += 1;
+  );
+  pass += 1;
+);
+
+gb = act*NP;
+
+// ---------- time panel ----------
+panel(10, 192, 330, 160, "TIME", C_BL);
+mode = TP[gb+P_MODE];
+pill(24, 222, 70, 22, "NORMAL", mode == 0, C_BL) ? setp(P_MODE, 0);
+pill(98, 222, 70, 22, "DOTTED", mode == 1, C_BL) ? setp(P_MODE, 1);
+pill(172, 222, 76, 22, "TRIPLET", mode == 2, C_BL) ? setp(P_MODE, 2);
+pill(252, 222, 74, 22, "MS", mode == 3, C_BL) ? setp(P_MODE, 3);
+mode = TP[gb+P_MODE];
+
+dx_ = 24; dy_ = 252; dw_ = 220; dh_ = 56;
+col(C_INSET); rr(dx_, dy_, dw_, dh_, 8);
+mode == 3 ? (
+  over_ = hit(dx_, dy_, dw_, dh_);
+  ctl(50, over_);
+  drag_id == 50 ? (
+    dstart ? ( dsv = TP[gb+P_MS]; dstart = 0; );
+    v_ = dsv * 2^((dsy - my)/(fine ? 600 : 120));
+    setp(P_MS, max(1, min(10000, floor(v_*10 + 0.5)/10)));
+  );
+  dbl_id == 50 ? ( setp(P_MS, 250); dbl_id = 0; );
+  over_ && mouse_wheel != 0 ? (
+    v_ = TP[gb+P_MS] + (mouse_wheel > 0 ? 1 : -1) * (fine ? 0.1 : TP[gb+P_MS] < 100 ? 1 : TP[gb+P_MS] < 1000 ? 5 : 25);
+    setp(P_MS, max(1, min(10000, v_))); mouse_wheel = 0;
+  );
+  (over_ || drag_id == 50) ? ( col(C_HOVER); rr(dx_+4, dy_+4, dw_-8, dh_-8, 6); );
+  TP[gb+P_MS] >= 1000 ? sprintf(#tv, "%.3f s", TP[gb+P_MS]/1000) : sprintf(#tv, "%.1f ms", TP[gb+P_MS]);
+  gfx_setfont(4); col(C_BL); txt(dx_, dy_, dw_, dh_, #tv, 1);
+) : (
+  hx_ = dx_ + dw_/2;
+  // numerator (left half) / denominator (right half)
+  j = 0;
+  loop(2,
+    id_ = 51 + j; px_ = j == 0 ? dx_ : hx_;
+    over_ = hit(px_, dy_, dw_/2, dh_);
+    ctl(id_, over_);
+    pp_ = j == 0 ? P_NUM : P_DEN; mxv = j == 0 ? 32 : 64;
+    drag_id == id_ ? (
+      dstart ? ( dsv = TP[gb+pp_]; dstart = 0; );
+      setp(pp_, max(1, min(mxv, floor(dsv + (dsy - my)/(fine ? 24 : 9) + 0.5))));
+    );
+    dbl_id == id_ ? ( setp(pp_, j == 0 ? 1 : 8); dbl_id = 0; );
+    over_ && mouse_wheel != 0 ? ( setp(pp_, max(1, min(mxv, TP[gb+pp_] + (mouse_wheel > 0 ? 1 : -1)))); mouse_wheel = 0; );
+    (over_ || drag_id == id_) ? ( col(C_HOVER); rr(px_ + 4 + j*6, dy_+4, dw_/2 - 14, dh_-8, 6); );
+    j += 1;
+  );
+  gfx_setfont(4); col(C_BL);
+  sprintf(#tv, "%d", TP[gb+P_NUM]); txt(dx_, dy_, dw_/2 - 16, dh_, #tv, 2);
+  txt(hx_ - 10, dy_, 20, dh_, "/", 1);
+  sprintf(#tv, "%d", TP[gb+P_DEN]); txt(hx_ + 16, dy_, dw_/2 - 16, dh_, #tv, 0);
+);
+
+// division menu + link
+pill(252, 252, 74, 26, "MENU ▾", 0, C_BL) ? (
+  #menu = ""; k = 0;
+  loop(NMENU,
+    k > 0 ? strcat(#menu, "|");
+    (mode != 3 && TP[gb+P_NUM] == MNUM[k] && TP[gb+P_DEN] == MDEN[k]) ? strcat(#menu, "!");
+    sprintf(#tv, "%d/%d", MNUM[k], MDEN[k]); strcat(#menu, #tv);
+    k += 1;
+  );
+  gfx_x = X(252); gfx_y = Y(280);
+  r_ = gfx_showmenu(#menu);
+  r_ > 0 ? (
+    TP[gb+P_MODE] == 3 ? setp(P_MODE, 0);
+    setp(P_NUM, MNUM[r_-1]); setp(P_DEN, MDEN[r_-1]);
+  );
+  last_down = 0; down = 0;
+);
+pill(252, 282, 74, 26, "LINK", LNK[0], C_PU) ? LNK[0] = !LNK[0];
+
+gsec = tapsec(act);
+gfx_setfont(1); col(C_LABEL);
+mode == 3 ? sprintf(#tv, "= %.2f beats @ %.1f BPM", gsec/beat, bpm)
+          : sprintf(#tv, "= %.1f ms @ %.1f BPM", gsec*1000, bpm);
+gsec*srate > buflen - 4 ? strcat(#tv, "  (max 10 s)");
+txt(24, 314, 300, 18, #tv, 0);
+gfx_setfont(6);
+txt(24, 330, 300, 16, mode == 3 ? "drag up/down · wheel · dbl-click reset" : "drag numbers up/down · wheel · dbl-click", 0);
+
+// ---------- mix panel ----------
+panel(10, 360, 330, 110, "MIX", C_TE);
+mixrow(1, "WET", 390);
+mixrow(2, "DRY", 424);
+
+// ---------- tap panel ----------
+sprintf(#pt, "TAP %d", act+1);
+panel(348, 192, 462, 278, #pt, C_PU);
+pill(362, 222, 92, 22, TP[gb+P_EN] ? "ENABLED" : "DISABLED", TP[gb+P_EN], C_GR) ? TP[gb+P_EN] = !TP[gb+P_EN];
+pill(460, 222, 116, 22, "SOLO ACTIVE", GL[1], C_OR) ? GL[1] = !GL[1];
+alllink = 1; k = 0; loop(8, !LNK[k] ? alllink = 0; k += 1);
+pill(582, 222, 96, 22, "LINK ALL", alllink, C_PU) ? ( k = 0; loop(8, LNK[k] = !alllink; k += 1); );
+pill(684, 222, 112, 22, "RESET TAP", 0, C_PU) ? (
+  k = P_FB; loop(7, setp(k, pdef(k)); k += 1);
+);
+
+prow(P_FB,   "FEEDBACK", 256);
+prow(P_LP,   "LOWPASS",  285);
+prow(P_HP,   "HIPASS",   314);
+prow(P_BITS, "RESOLUTION", 343);
+prow(P_WID,  "WIDTH",    372);
+prow(P_VOL,  "VOLUME",   401);
+prow(P_PAN,  "PAN",      430);
+
+GL[0] = act;
+last_down = down; last_fine = fine;
+mouse_wheel = 0;
