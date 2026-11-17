@@ -310,6 +310,7 @@ void QuickDelayProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
     state.setProperty ("activeTap", activeTap.load(), nullptr);
+    state.setProperty ("uiScale", uiScale.load(), nullptr);
     for (int g = 0; g < NumLinks; ++g)
         state.setProperty ("link" + juce::String (g), links[(size_t) g].load(), nullptr);
     if (auto xml = state.createXml())
@@ -323,6 +324,12 @@ void QuickDelayProcessor::setStateInformation (const void* data, int sizeInBytes
     auto state = juce::ValueTree::fromXml (*xml);
     apvts.replaceState (state);
     activeTap = juce::jlimit (0, NumTaps - 1, (int) state.getProperty ("activeTap", 0));
+    uiScale = juce::jlimit (0.75f, 2.5f, (float) state.getProperty ("uiScale", 1.0f));
+    if (auto* ed = dynamic_cast<juce::AudioProcessorEditor*> (getActiveEditor()))
+        juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<juce::AudioProcessorEditor> (ed), this]
+        {
+            if (safe != nullptr) safe->setSize (juce::roundToInt (820 * uiScale.load()), juce::roundToInt (480 * uiScale.load()));
+        });
     for (int g = 0; g < NumLinks; ++g)
         links[(size_t) g] = (bool) state.getProperty ("link" + juce::String (g), false);
 }

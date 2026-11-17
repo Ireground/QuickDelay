@@ -73,7 +73,13 @@ QuickDelayEditor::QuickDelayEditor (QuickDelayProcessor& p)
     bReset   = R (684, 222, 112, 22);
     for (int i = 0; i < 7; ++i) rows[(size_t) i] = R (362, 256.0f + i * 29.0f, 434, 26);
 
-    setSize (W, H);
+    bSize = R (300, 23, 96, 20);
+
+    setResizable (true, true);
+    setResizeLimits (W * 3 / 4, H * 3 / 4, W * 5 / 2, H * 5 / 2);
+    if (auto* c = getConstrainer()) c->setFixedAspectRatio ((double) W / (double) H);
+    const float s = juce::jlimit (0.75f, 2.5f, proc.uiScale.load());
+    setSize (juce::roundToInt (W * s), juce::roundToInt (H * s));
     startTimerHz (30);
 }
 
@@ -199,6 +205,7 @@ QuickDelayEditor::Target QuickDelayEditor::findTarget (juce::Point<float> pt) co
         if ((int) tv (P::Mode) == P::Millis) return { MsBox, -1 };
         return { pt.x < display.getCentreX() ? FracNum : FracDen, -1 };
     }
+    if (bSize.contains (pt))     return { SizeBtn, -1 };
     if (bMenu.contains (pt))     return { MenuBtn, -1 };
     if (bTimeLink.contains (pt)) return { TimeLink, -1 };
 
@@ -221,7 +228,7 @@ QuickDelayEditor::Target QuickDelayEditor::findTarget (juce::Point<float> pt) co
 //==============================================================================
 void QuickDelayEditor::mouseMove (const juce::MouseEvent& e)
 {
-    const auto t = findTarget (e.position);
+    const auto t = findTarget (pos (e));
     if (! (t == hover)) { hover = t; repaint(); }
 }
 
@@ -233,10 +240,10 @@ void QuickDelayEditor::mouseExit (const juce::MouseEvent&)
 
 void QuickDelayEditor::mouseDown (const juce::MouseEvent& e)
 {
-    const auto t = findTarget (e.position);
+    const auto t = findTarget (pos (e));
     active = {};
-    dragStartX = e.position.x;
-    dragStartY = e.position.y;
+    dragStartX = pos (e).x;
+    dragStartY = pos (e).y;
     dragShift = e.mods.isShiftDown();
 
     switch (t.kind)
@@ -246,6 +253,7 @@ void QuickDelayEditor::mouseDown (const juce::MouseEvent& e)
         case TabDot:   proc.setTapValue (t.index, P::En, proc.tapValue (t.index, P::En) > 0.5f ? 0.0f : 1.0f); break;
         case ModeBtn:  setTap (P::Mode, (float) t.index); break;
         case MenuBtn:  openDivisionMenu(); break;
+        case SizeBtn:  openSizeMenu(); break;
         case TimeLink: proc.setLinked (0, ! proc.isLinked (0)); break;
         case EnBtn:    proc.setTapValue (act(), P::En, tv (P::En) > 0.5f ? 0.0f : 1.0f); break;
         case SoloBtn:  proc.setGlobalValue ("solo", proc.globalValue ("solo") > 0.5f ? 0.0f : 1.0f); break;
@@ -283,8 +291,8 @@ void QuickDelayEditor::applyDrag (const juce::MouseEvent& e)
     {
         // re-anchor so switching to fine mode doesn't jump
         dragShift = fine;
-        dragStartX = e.position.x;
-        dragStartY = e.position.y;
+        dragStartX = pos (e).x;
+        dragStartY = pos (e).y;
         switch (active.kind)
         {
             case RowSlider: dragStartVal = toNorm (rowParams[active.index], tv (rowParams[active.index])); break;
@@ -295,7 +303,8 @@ void QuickDelayEditor::applyDrag (const juce::MouseEvent& e)
             default: break;
         }
     }
-    const float dx = e.position.x - dragStartX, dy = dragStartY - e.position.y;
+    const auto pt = pos (e);
+    const float dx = pt.x - dragStartX, dy = dragStartY - pt.y;
 
     switch (active.kind)
     {
@@ -337,13 +346,13 @@ void QuickDelayEditor::mouseDrag (const juce::MouseEvent& e)
 void QuickDelayEditor::mouseUp (const juce::MouseEvent& e)
 {
     active = {};
-    hover = findTarget (e.position);
+    hover = findTarget (pos (e));
     repaint();
 }
 
 void QuickDelayEditor::mouseDoubleClick (const juce::MouseEvent& e)
 {
-    const auto t = findTarget (e.position);
+    const auto t = findTarget (pos (e));
     switch (t.kind)
     {
         case RowSlider: { const int p = rowParams[t.index]; setTap (p, P::defaultValue (act(), p)); break; }
@@ -362,7 +371,7 @@ void QuickDelayEditor::mouseWheelMove (const juce::MouseEvent& e, const juce::Mo
     if (std::abs (w.deltaY) < 1.0e-4f) return;
     const float dir = w.deltaY > 0 ? 1.0f : -1.0f;
     const bool fine = e.mods.isShiftDown();
-    const auto t = findTarget (e.position);
+    const auto t = findTarget (pos (e));
     switch (t.kind)
     {
         case RowSlider:
@@ -404,7 +413,7 @@ void QuickDelayEditor::openDivisionMenu()
     }
     juce::Component::SafePointer<QuickDelayEditor> safe (this);
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this)
-                                               .withTargetScreenArea (localAreaToGlobal (bMenu.toNearestInt())),
+                                               .withTargetScreenArea (localAreaToGlobal ((bMenu * uiScale()).toNearestInt())),
                      [safe] (int r)
                      {
                          if (safe == nullptr || r <= 0) return;
@@ -414,6 +423,29 @@ void QuickDelayEditor::openDivisionMenu()
                          safe->setTap (P::Den, (float) d.den);
                          safe->repaint();
                      });
+}
+
+void QuickDelayEditor::openSizeMenu()
+{
+    juce::PopupMenu m;
+    const int pcts[] = { 100, 125, 150, 175, 200 };
+    const int cur = juce::roundToInt (uiScale() * 100.0f);
+    for (int i = 0; i < 5; ++i)
+        m.addItem (i + 1, juce::String (pcts[i]) + "%", true, std::abs (cur - pcts[i]) <= 1);
+    juce::Component::SafePointer<QuickDelayEditor> safe (this);
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this)
+                                               .withTargetScreenArea (localAreaToGlobal ((bSize * uiScale()).toNearestInt())),
+                     [safe, pcts] (int r)
+                     {
+                         if (safe == nullptr || r <= 0) return;
+                         const float f = pcts[r - 1] / 100.0f;
+                         safe->setSize (juce::roundToInt (W * f), juce::roundToInt (H * f));
+                     });
+}
+
+void QuickDelayEditor::resized()
+{
+    proc.uiScale = uiScale();
 }
 
 //==============================================================================
@@ -453,6 +485,7 @@ void QuickDelayEditor::drawLine (juce::Graphics& g, juce::Rectangle<float> tr, f
 void QuickDelayEditor::paint (juce::Graphics& g)
 {
     g.fillAll (cBg);
+    g.addTransform (juce::AffineTransform::scale (uiScale()));
     const int a = act();
     const double bpm = proc.getBpm();
     const bool solo = proc.globalValue ("solo") > 0.5f;
@@ -469,6 +502,16 @@ void QuickDelayEditor::paint (juce::Graphics& g)
     g.setFont (mono (11.0f));
     g.setColour (cLabel);
     g.drawText ("8-TAP DELAY", pHeader.getX() + 176, pHeader.getY() + 2, 120, pHeader.getHeight(), juce::Justification::centredLeft);
+
+    {
+        drawPill (g, bSize, "SIZE " + juce::String (juce::roundToInt (uiScale() * 100.0f)) + "%",
+                  hov (SizeBtn) ? cInset2 : cInset, cText);
+        juce::Path tri;
+        const float tx = bSize.getRight() - 12, ty = bSize.getCentreY();
+        tri.addTriangle (tx - 3.5f, ty - 2, tx + 3.5f, ty - 2, tx, ty + 2.5f);
+        g.setColour (cText);
+        g.fillPath (tri);
+    }
 
     int onCount = 0;
     for (int t = 0; t < P::NumTaps; ++t) onCount += proc.tapValue (t, P::En) > 0.5f ? 1 : 0;

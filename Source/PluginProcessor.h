@@ -65,6 +65,9 @@ public:
     void setLinked (int group, bool on) { links[(size_t) group] = on; }
     static int linkGroup (int p);
 
+    // editor size (1.0 = 100%), saved with the project
+    std::atomic<float> uiScale { 1.0f };
+
 private:
     struct Svf
     {

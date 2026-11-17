@@ -7,6 +7,7 @@ A simple 8-tap delay (VST3) for REAPER, modelled on ReaDelay but without the clu
 - **Per tap:** feedback, lowpass, hipass, resolution (bits), stereo width, volume, pan.
 - **LINK:** each control has a LINK switch. When it's on, changing that control on any tap sets the same value on all 8 taps (time links mode, fraction and ms together). **LINK ALL** switches every link at once.
 - **ENABLED**, **SOLO ACTIVE** (hear only the selected tap), **RESET TAP**, plus global **WET** and **DRY**.
+- **SIZE:** 100-200% presets in the header, or drag the bottom-right corner. The size is saved with the project.
 - Every tap parameter can be automated in REAPER (T1 Feedback, T2 Lowpass, ...).
 
 ## Mouse
