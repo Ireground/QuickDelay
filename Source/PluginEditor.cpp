@@ -2,24 +2,26 @@
 
 namespace
 {
-    // HatsOff light scheme
-    const juce::Colour cBg      { 0xFF141414 };
-    const juce::Colour cPanel   { 0xFFE4E4E1 };
-    const juce::Colour cInset   { 0xFFC9C9C5 };
-    const juce::Colour cInset2  { 0xFFBBBBB7 };
-    const juce::Colour cLabel   { 0xFF5C5C59 };
-    const juce::Colour cText    { 0xFF1C1C1A };
-    const juce::Colour cTrack   { 0xFFB4B4B0 };
-    const juce::Colour cOrange  { 0xFFEF5C25 };
-    const juce::Colour cOrangeH { 0xFFD94E1C };
-    const juce::Colour cBlue    { 0xFF3960B6 };
-    const juce::Colour cBlueH   { 0xFF2F519C };
-    const juce::Colour cTeal    { 0xFF2D908B };
-    const juce::Colour cPurple  { 0xFF8A4AB8 };
-    const juce::Colour cPurpleH { 0xFF763CA0 };
-    const juce::Colour cPurpleL { 0xFFCDB8E0 };
-    const juce::Colour cGreen   { 0xFF23955F };
-    const juce::Colour cGreenH  { 0xFF1E8152 };
+    // StageDeck (FabFilter Pro-R-like) dark blue scheme
+    const juce::Colour cBgTop   { 0xFF22303F };
+    const juce::Colour cBg      { 0xFF111A23 };
+    const juce::Colour cPanel   { 0xFF0E161F };
+    const juce::Colour cInset   { 0xFF18232F };
+    const juce::Colour cInset2  { 0xFF223142 };
+    const juce::Colour cLabel   { 0xFF8394A6 };
+    const juce::Colour cText    { 0xFFE9EEF3 };
+    const juce::Colour cTrack   { 0xFF2C3B4C };
+    const juce::Colour cOnAcc   { 0xFF0D151D };   // dark text on coloured pills
+    const juce::Colour cOrange  { 0xFFF2C14E };   // gold: selected tap / solo
+    const juce::Colour cOrangeH { 0xFFE0AE3A };
+    const juce::Colour cBlue    { 0xFF5AB4E8 };
+    const juce::Colour cBlueH   { 0xFF479FD2 };
+    const juce::Colour cTeal    { 0xFF4FC7B4 };
+    const juce::Colour cPurple  { 0xFFA48CF0 };
+    const juce::Colour cPurpleH { 0xFF8F77DC };
+    const juce::Colour cPurpleL { 0xFF2A2F4A };
+    const juce::Colour cGreen   { 0xFF4CC38A };
+    const juce::Colour cGreenH  { 0xFF3EAF79 };
 
     constexpr int W = 820, H = 480;
 
@@ -51,6 +53,12 @@ namespace
 QuickDelayEditor::QuickDelayEditor (QuickDelayProcessor& p)
     : AudioProcessorEditor (p), proc (p)
 {
+    // dark blue popup menus to match the StageDeck scheme
+    auto& lf = getLookAndFeel();
+    lf.setColour (juce::PopupMenu::backgroundColourId, cPanel);
+    lf.setColour (juce::PopupMenu::textColourId, cText);
+    lf.setColour (juce::PopupMenu::highlightedBackgroundColourId, cBlue.withAlpha (0.35f));
+    lf.setColour (juce::PopupMenu::highlightedTextColourId, juce::Colours::white);
     using R = juce::Rectangle<float>;
     pHeader = R (10, 10, 800, 46);
     pTaps   = R (10, 64, 800, 120);
@@ -213,7 +221,7 @@ QuickDelayEditor::Target QuickDelayEditor::findTarget (juce::Point<float> pt) co
     if (bTimeLink.contains (pt)) return { TimeLink, -1 };
 
     for (int i = 0; i < 2; ++i)
-        if (mixTrackRect (mixRows[(size_t) i]).expanded (6, 0).contains (pt)) return { Mix, i };
+        if (mixTrackRect (mixRows[(size_t) i]).expanded (9, 4).contains (pt)) return { Mix, i };
 
     if (bEn.contains (pt))      return { EnBtn, -1 };
     if (bSolo.contains (pt))    return { SoloBtn, -1 };
@@ -223,7 +231,7 @@ QuickDelayEditor::Target QuickDelayEditor::findTarget (juce::Point<float> pt) co
     for (int i = 0; i < 7; ++i)
     {
         if (rowLinkRect (rows[(size_t) i]).contains (pt)) return { RowLink, i };
-        if (rowTrackRect (rows[(size_t) i]).expanded (6, 0).contains (pt)) return { RowSlider, i };
+        if (rowTrackRect (rows[(size_t) i]).expanded (9, 4).contains (pt)) return { RowSlider, i };
     }
     return {};
 }
@@ -476,18 +484,26 @@ void QuickDelayEditor::drawPill (juce::Graphics& g, juce::Rectangle<float> r, co
 void QuickDelayEditor::drawLine (juce::Graphics& g, juce::Rectangle<float> tr, float n, juce::Colour col, bool hot) const
 {
     n = juce::jlimit (0.0f, 1.0f, n);
-    const float y = tr.getCentreY();
+    const float y = tr.getCentreY(), x = tr.getX() + n * tr.getWidth();
     g.setColour (cTrack);
-    g.fillRect (tr.getX(), y - 1, tr.getWidth(), 2.0f);
+    g.fillRoundedRectangle (tr.getX(), y - 2, tr.getWidth(), 4.0f, 2.0f);
+    g.setColour (col.withAlpha (hot ? 1.0f : 0.85f));
+    g.fillRoundedRectangle (tr.getX(), y - 2, std::max (4.0f, x - tr.getX()), 4.0f, 2.0f);
+
+    // round handle (easier to grab than a thin line)
+    const float r = hot ? 7.5f : 6.5f;
+    g.setColour (juce::Colours::black.withAlpha (0.45f));
+    g.fillEllipse (x - r, y - r + 1.5f, r * 2, r * 2);
     g.setColour (col);
-    g.fillRect (tr.getX(), y - 1, n * tr.getWidth(), 2.0f);
-    g.setColour (hot ? cText : col);
-    g.fillRect (tr.getX() + n * tr.getWidth() - 1.5f, y - 6, 3.0f, 12.0f);
+    g.fillEllipse (x - r, y - r, r * 2, r * 2);
+    g.setColour (hot ? cText : col.brighter (0.4f));
+    g.drawEllipse (x - r + 0.75f, y - r + 0.75f, r * 2 - 1.5f, r * 2 - 1.5f, hot ? 1.5f : 1.0f);
 }
 
 void QuickDelayEditor::paint (juce::Graphics& g)
 {
-    g.fillAll (cBg);
+    g.setGradientFill (juce::ColourGradient (cBgTop, 0, 0, cBg, 0, (float) getHeight(), false));
+    g.fillAll();
     g.addTransform (juce::AffineTransform::scale (uiScale()));
     const int a = act();
     const double bpm = proc.getBpm();
@@ -500,7 +516,7 @@ void QuickDelayEditor::paint (juce::Graphics& g)
     g.setFont (mono (25.0f, true));
     g.setColour (cText);
     g.drawText ("QUICK", pHeader.getX() + 16, pHeader.getY(), 90, pHeader.getHeight(), juce::Justification::centredLeft);
-    g.setColour (cOrange);
+    g.setColour (cBlue);
     g.drawText ("DELAY", pHeader.getX() + 16 + 70, pHeader.getY(), 90, pHeader.getHeight(), juce::Justification::centredLeft);
     g.setFont (mono (11.0f));
     g.setColour (cLabel);
@@ -521,7 +537,7 @@ void QuickDelayEditor::paint (juce::Graphics& g)
     {
         const juce::String st = juce::String (bpm, 1) + " BPM" + dotSep + juce::String (onCount) + "/8 ON" + (solo ? dotSep + "SOLO" : juce::String());
         const float pw = st.length() * 6.4f + 22.0f;
-        drawPill (g, { pHeader.getRight() - 14 - pw, pHeader.getY() + 13, pw, 20 }, st, solo ? cOrange : cTeal, juce::Colours::white, 11.0f);
+        drawPill (g, { pHeader.getRight() - 14 - pw, pHeader.getY() + 13, pw, 20 }, st, solo ? cOrange : cTeal, cOnAcc, 11.0f);
     }
 
     // ---------- taps ----------
@@ -541,14 +557,14 @@ void QuickDelayEditor::paint (juce::Graphics& g)
         const auto dot = juce::Rectangle<float> (r.getX() + 9, r.getCentreY() - 4.5f, 9, 9);
         if (sel)
         {
-            g.setColour (juce::Colours::white);
+            g.setColour (cOnAcc);
             if (en) g.fillEllipse (dot); else g.drawEllipse (dot.reduced (0.5f), 1.4f);
         }
         else if (en) { g.setColour (cGreen); g.fillEllipse (dot); }
         else         { g.setColour (cLabel); g.drawEllipse (dot.reduced (0.5f), 1.4f); }
-        if (hov (TabDot, i)) { g.setColour (sel ? juce::Colours::white : cText); g.drawEllipse (dot.expanded (2.5f), 1.0f); }
+        if (hov (TabDot, i)) { g.setColour (sel ? cOnAcc : cText); g.drawEllipse (dot.expanded (2.5f), 1.0f); }
 
-        g.setColour (sel ? juce::Colours::white : (en ? cText : cLabel));
+        g.setColour (sel ? cOnAcc : (en ? cText : cLabel));
         g.setFont (mono (13.0f, true));
         g.drawText (juce::String (i + 1), r.getX() + 24, r.getY(), 16, r.getHeight(), juce::Justification::centredLeft);
         g.setFont (mono (11.0f));
@@ -608,7 +624,7 @@ void QuickDelayEditor::paint (juce::Graphics& g)
         const bool on = mode == i;
         drawPill (g, modeBtns[(size_t) i], modeLabels[i],
                   on ? (hov (ModeBtn, i) ? cBlueH : cBlue) : (hov (ModeBtn, i) ? cInset2 : cInset),
-                  on ? juce::Colours::white : cText);
+                  on ? cOnAcc : cText);
     }
     g.setColour (cInset);
     g.fillRoundedRectangle (display, 7.0f);
@@ -641,7 +657,7 @@ void QuickDelayEditor::paint (juce::Graphics& g)
         g.fillPath (tri);
         const bool on = proc.isLinked (0);
         drawPill (g, bTimeLink, "LINK", on ? (hov (TimeLink) ? cPurpleH : cPurple) : (hov (TimeLink) ? cPurpleL : cInset),
-                  on ? juce::Colours::white : cPurple);
+                  on ? cOnAcc : cPurple);
     }
     {
         const double sec = proc.tapSeconds (a);
@@ -677,13 +693,13 @@ void QuickDelayEditor::paint (juce::Graphics& g)
     {
         const bool en = tv (P::En) > 0.5f;
         drawPill (g, bEn, en ? "ENABLED" : "DISABLED", en ? (hov (EnBtn) ? cGreenH : cGreen) : (hov (EnBtn) ? cInset2 : cInset),
-                  en ? juce::Colours::white : cLabel);
+                  en ? cOnAcc : cLabel);
         drawPill (g, bSolo, "SOLO ACTIVE", solo ? (hov (SoloBtn) ? cOrangeH : cOrange) : (hov (SoloBtn) ? cInset2 : cInset),
-                  solo ? juce::Colours::white : cText);
+                  solo ? cOnAcc : cText);
         bool all = true;
         for (int gr = 0; gr < P::NumLinks; ++gr) all = all && proc.isLinked (gr);
         drawPill (g, bLinkAll, "LINK ALL", all ? (hov (LinkAll) ? cPurpleH : cPurple) : (hov (LinkAll) ? cPurpleL : cInset),
-                  all ? juce::Colours::white : cPurple);
+                  all ? cOnAcc : cPurple);
         drawPill (g, bReset, "RESET TAP", hov (ResetBtn) ? cInset2 : cInset, cText);
     }
     for (int i = 0; i < 7; ++i)
@@ -692,7 +708,7 @@ void QuickDelayEditor::paint (juce::Graphics& g)
         const int p = rowParams[i];
         const bool linked = proc.isLinked (P::linkGroup (p));
         drawPill (g, rowLinkRect (row), "LINK", linked ? (hov (RowLink, i) ? cPurpleH : cPurple) : (hov (RowLink, i) ? cPurpleL : cInset),
-                  linked ? juce::Colours::white : cPurple, 10.0f);
+                  linked ? cOnAcc : cPurple, 10.0f);
         g.setFont (mono (12.0f));
         g.setColour (cLabel);
         g.drawText (rowLabels[i], row.getX() + 50, row.getY(), 86, row.getHeight(), juce::Justification::centredLeft);
